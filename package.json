@@ -1,6 +1,6 @@
 {
   "name": "coder-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MOSS x Claude Code x Codex - 五层调度验证测试床",
   "type": "module",
   "main": "src/index.js",
