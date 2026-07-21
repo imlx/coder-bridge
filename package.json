@@ -1,17 +1,18 @@
 {
   "name": "coder-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MOSS x Claude Code x Codex - 五层调度验证测试床",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
-    "test": "node --test tests/unit.test.js",
+    "test": "node --test tests/unit.test.js tests/bridge.test.js tests/scheduler.test.js tests/ratelimiter-burst.test.js",
     "demo": "node src/index.js",
     "demo:1": "node src/demo-level1.js",
     "demo:2": "node src/demo-level2.js",
     "demo:3": "node src/demo-level3.js",
     "demo:4": "node src/demo-level4.js",
-    "demo:5": "node src/demo-level5.js"
+    "demo:5": "node src/demo-level5.js",
+    "test:bridge": "node --test tests/bridge.test.js"
   },
   "license": "MIT"
 }
