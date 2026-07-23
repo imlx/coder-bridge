@@ -51,7 +51,7 @@ describe('AgentPipeline', () => {
 
     it('应该拒绝非 registry 对象', () => {
       assert.throws(() => new AgentPipeline(null), /requires an AgentRegistry/);
-      assert.throws(() => new AgentBridge({}), /requires an AgentRegistry/);
+      assert.throws(() => new AgentPipeline({}), /requires an AgentRegistry/);
       assert.throws(() => new AgentPipeline({ has: () => {} }), /requires an AgentRegistry/);
     });
   });

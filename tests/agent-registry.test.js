@@ -18,13 +18,14 @@ function mockBridge() {
 // ── 测试 ───────────────────────────────────────────────────
 
 describe('AgentRegistry - 构造', () => {
-  it('默认加载 4 个内置角色', () => {
+  it('默认加载 5 个内置角色', () => {
     const reg = new AgentRegistry();
-    assert.equal(reg.list().length, 4);
+    assert.equal(reg.list().length, 5);
     assert.ok(reg.has('reviewer'));
     assert.ok(reg.has('fixer'));
     assert.ok(reg.has('tester'));
     assert.ok(reg.has('architect'));
+    assert.ok(reg.has('coder'));
   });
 
   it('builtins=false 时不加载内置角色', () => {

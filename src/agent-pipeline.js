@@ -175,7 +175,7 @@ export class AgentPipeline {
    */
   describe() {
     if (this._steps.length === 0) return 'AgentPipeline(empty)';
-    const chain = this._steps.map((s, i) => `${i + 1}.${s.agent}`).join(' → ');
+    const chain = this._steps.map((s, i) => `${i + 1}.${s.agent}`).join(' -> ');
     return `AgentPipeline[${this._steps.length}]: ${chain}`;
   }
 }
