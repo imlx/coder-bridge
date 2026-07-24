@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/index.js",
   "scripts": {
-    "test": "node --test tests/unit.test.js tests/bridge.test.js tests/scheduler.test.js tests/ratelimiter-burst.test.js tests/hook-monitor.test.js tests/bg-agent.test.js tests/agent-registry.test.js",
+    "test": "node --test tests/unit.test.js tests/bridge.test.js tests/scheduler.test.js tests/ratelimiter-burst.test.js tests/hook-monitor.test.js tests/bg-agent.test.js tests/agent-registry.test.js tests/agent-pipeline.test.js",
     "demo": "node src/index.js",
     "demo:1": "node src/demo-level1.js",
     "demo:2": "node src/demo-level2.js",
@@ -14,7 +14,8 @@
     "demo:5": "node src/demo-level5.js",
     "test:bridge": "node --test tests/bridge.test.js",
     "test:hooks": "node --test tests/hook-monitor.test.js",
-    "test:registry": "node --test tests/agent-registry.test.js"
+    "test:registry": "node --test tests/agent-registry.test.js",
+    "test:pipeline": "node --test tests/agent-pipeline.test.js"
   },
   "license": "MIT"
 }
