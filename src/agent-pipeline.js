@@ -4,12 +4,23 @@
  * 将多个 Agent 角色串联成一条流水线，前一步的输出作为后一步的输入。
  * 这是 Level 5 架构文档演进计划中期的第一步："多 agent 流水线"。
  *
+ * 增强功能（v2）：
+ *   - 条件路由 (when)：根据条件跳过步骤
+ *   - 失败重试 (retry)：步骤失败时自动重试
+ *   - 错误恢复 (onError)：提供 fallback 输出，不中断流水线
+ *   - 步骤跳转 (goto)：执行完成后跳转到指定命名步骤
+ *   - 执行报告 (report)：详细的执行状态报告
+ *
  * 典型用法：
  *   const pipeline = new AgentPipeline(registry)
  *     .step('architect', (input) => `设计方案: ${input}`)
- *     .step('coder', (input) => `实现以下设计: ${input}`)
- *     .step('reviewer', (input) => `审查以下代码: ${input}`)
- *     .step('fixer', (input) => `修复审查发现的问题: ${input}`);
+ *     .step('coder', (input) => `实现: ${input}`, {
+ *       retry: 2,                    // 失败重试 2 次
+ *       onError: (err) => 'fallback' // 错误恢复
+ *     })
+ *     .step('reviewer', (input) => `审查: ${input}`, {
+ *       when: (input) => input.length > 10  // 条件执行
+ *     });
  *
  *   const { results, final } = await pipeline.run(bridge, '用户需求描述');
  *
@@ -18,6 +29,7 @@
  *   - 模板函数：每步的 task 是 (prevOutput) => string，支持上下文传递
  *   - 可中断：run() 返回所有步骤结果，失败步骤标记 error
  *   - 与 AgentRegistry + ClaudeBridge 解耦：Pipeline 只管编排顺序和上下文传递
+ *   - 向后兼容：step(agent, task) 无 options 时行为与 v1 完全一致
  *
  * 运行：import { AgentPipeline } from './agent-pipeline.js'
  */
@@ -31,15 +43,28 @@ import { RegistryError } from './agent-registry.js';
  * @property {string} [status] - 运行时状态：pending|running|done|error|skipped
  * @property {*} [result] - 执行结果
  * @property {string} [error] - 错误信息
+ * @property {string|null} [name] - 步骤名称（用于 goto 跳转）
+ * @property {function|null} [when] - 条件谓词，返回 false 时跳过该步
+ * @property {number} [retry] - 失败重试次数（0=不重试）
+ * @property {number} [retryDelay] - 重试间隔（毫秒）
+ * @property {function|null} [onError] - 错误恢复函数，返回值作为该步输出
+ * @property {function|null} [goto] - 步骤完成后跳转到指定命名步骤
+ * @property {number} [attempts] - 实际尝试次数
+ * @property {string|null} [skippedReason] - 跳过原因
+ * @property {boolean} [recovered] - 是否通过 onError 恢复
  */
 
 /**
  * @typedef {Object} PipelineResult
  * @property {PipelineStep[]} steps - 每步的执行状态和结果
  * @property {*} final - 最后一步的输出（失败时为最后成功步的输出）
- * @property {boolean} success - 是否全部步骤成功
+ * @property {boolean} success - 是否全部步骤成功（无 error 状态）
  * @property {number} completedCount - 成功完成的步骤数
+ * @property {number} skippedCount - 跳过的步骤数
  */
+
+/** goto 循环保护：最大迭代次数 */
+const MAX_ITERATIONS = 1000;
 
 export class AgentPipeline {
   /**
@@ -59,10 +84,17 @@ export class AgentPipeline {
    * 添加一个流水线步骤。
    * @param {string} agentName - 角色名称（必须在 registry 中已注册）
    * @param {function|string} task - 任务模板。函数则接收前一步输出；字符串则固定不变
+   * @param {object} [options]
+   * @param {string} [options.name] - 步骤名称（用于 goto 跳转目标）
+   * @param {function(*, object): boolean} [options.when] - 条件谓词，返回 false 时跳过
+   * @param {number} [options.retry=0] - 失败重试次数
+   * @param {number} [options.retryDelay=0] - 重试间隔（毫秒）
+   * @param {function(Error, *, object): *} [options.onError] - 错误恢复，返回值作为该步输出
+   * @param {function(*, object): (string|null)} [options.goto] - 完成后跳转到命名步骤
    * @returns {AgentPipeline} this（链式）
    * @throws {RegistryError} 角色未注册
    */
-  step(agentName, task) {
+  step(agentName, task, options = {}) {
     if (!this._registry.has(agentName)) {
       throw new RegistryError(
         `Agent not registered: ${agentName}. Available: ${this._registry.list().join(', ')}`
@@ -75,6 +107,17 @@ export class AgentPipeline {
       agent: agentName,
       taskFn,
       status: 'pending',
+      // 增强配置
+      name: options.name || null,
+      when: options.when || null,
+      retry: options.retry || 0,
+      retryDelay: options.retryDelay || 0,
+      onError: options.onError || null,
+      goto: options.goto || null,
+      // 运行时状态
+      attempts: 0,
+      skippedReason: null,
+      recovered: false,
     });
 
     return this;
@@ -100,7 +143,8 @@ export class AgentPipeline {
    * 执行流水线。
    *
    * 依次执行每一步，前一步的输出作为后一步 taskFn 的输入。
-   * 默认遇错继续（continueOnError=false 时遇错停止）。
+   * 支持条件路由 (when)、失败重试 (retry)、错误恢复 (onError)、步骤跳转 (goto)。
+   * 默认遇错停止（continueOnError=false 时遇错停止）。
    *
    * @param {object} bridge - ClaudeBridge 实例（需有 runAs 方法）
    * @param {string} initialInput - 初始输入（传给第一步的 taskFn）
@@ -117,41 +161,131 @@ export class AgentPipeline {
 
     let currentInput = initialInput;
     let completedCount = 0;
+    let skippedCount = 0;
     let lastSuccessOutput = initialInput;
     let hasError = false;
 
-    for (const step of this._steps) {
+    /** @type {object} 执行上下文，供 when/onError/goto 回调使用 */
+    const ctx = {
+      initialInput,
+      completedCount: 0,
+      hasError: false,
+    };
+
+    let i = 0;
+    let iterations = 0;
+
+    while (i < this._steps.length) {
+      // 循环保护
+      if (++iterations > MAX_ITERATIONS) {
+        throw new RegistryError(
+          `Pipeline exceeded max iterations (${MAX_ITERATIONS}), possible goto loop`
+        );
+      }
+
+      const step = this._steps[i];
+
+      // 遇错停止逻辑
       if (hasError && !continueOnError) {
         step.status = 'skipped';
+        step.skippedReason = 'previous-error';
+        skippedCount++;
+        i++;
+        continue;
+      }
+
+      // 条件路由：when 为 false 时跳过
+      if (step.when && !step.when(currentInput, ctx)) {
+        step.status = 'skipped';
+        step.skippedReason = 'when-condition-false';
+        skippedCount++;
+        i++;
         continue;
       }
 
       step.status = 'running';
-      try {
-        const taskText = step.taskFn(currentInput);
-        const result = await bridge.runAs(step.agent, taskText);
+      step.attempts = 0;
 
-        step.result = result;
-        step.status = 'done';
-        currentInput = result;
-        lastSuccessOutput = result;
-        completedCount++;
-      } catch (err) {
-        step.status = 'error';
-        step.error = err.message || String(err);
-        hasError = true;
+      let stepResult = null;
+      let stepError = null;
 
-        if (!continueOnError) {
-          // 后续步骤在下一轮循环中会被标记为 skipped
+      // 执行（含重试）
+      const maxAttempts = step.retry + 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        step.attempts = attempt + 1;
+        try {
+          const taskText = step.taskFn(currentInput);
+          stepResult = await bridge.runAs(step.agent, taskText);
+          stepError = null;
+          break; // 成功，退出重试循环
+        } catch (err) {
+          stepError = err;
+          // 非最后一次重试时等待
+          if (attempt < maxAttempts - 1 && step.retryDelay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, step.retryDelay));
+          }
         }
       }
+
+      if (stepError) {
+        // 所有重试耗尽
+        if (step.onError) {
+          // 错误恢复
+          try {
+            const fallback = step.onError(stepError, currentInput, ctx);
+            step.result = fallback;
+            step.status = 'done';
+            step.error = null;
+            step.recovered = true;
+            currentInput = fallback;
+            lastSuccessOutput = fallback;
+            completedCount++;
+          } catch (_recoveryErr) {
+            step.status = 'error';
+            step.error = stepError.message || String(stepError);
+            hasError = true;
+            ctx.hasError = true;
+          }
+        } else {
+          step.status = 'error';
+          step.error = stepError.message || String(stepError);
+          hasError = true;
+          ctx.hasError = true;
+        }
+      } else {
+        step.result = stepResult;
+        step.status = 'done';
+        currentInput = stepResult;
+        lastSuccessOutput = stepResult;
+        completedCount++;
+      }
+
+      ctx.completedCount = completedCount;
+
+      // 步骤跳转：goto 返回目标步骤名称时跳转
+      if (step.status === 'done' && step.goto) {
+        const targetName = step.goto(step.result, ctx);
+        if (targetName) {
+          const targetIndex = this._steps.findIndex((s) => s.name === targetName);
+          if (targetIndex >= 0) {
+            i = targetIndex;
+            continue;
+          }
+          // 目标不存在时正常继续
+        }
+      }
+
+      i++;
     }
+
+    const hasAnyError = this._steps.some((s) => s.status === 'error');
 
     return {
       steps: this._steps.map((s) => ({ ...s })),
       final: lastSuccessOutput,
-      success: completedCount === this._steps.length,
+      success: !hasAnyError,
       completedCount,
+      skippedCount,
     };
   }
 
@@ -165,17 +299,57 @@ export class AgentPipeline {
       step.status = 'pending';
       delete step.result;
       delete step.error;
+      step.attempts = 0;
+      step.skippedReason = null;
+      step.recovered = false;
     }
     return this;
   }
 
   /**
    * 返回流水线的字符串描述（用于日志/调试）。
+   * 增强版：标注条件(?)、重试(×N)、命名步骤(name)。
    * @returns {string}
    */
   describe() {
     if (this._steps.length === 0) return 'AgentPipeline(empty)';
-    const chain = this._steps.map((s, i) => `${i + 1}.${s.agent}`).join(' -> ');
+    const chain = this._steps
+      .map((s, i) => {
+        let label = `${i + 1}.${s.agent}`;
+        if (s.name) label += `(${s.name})`;
+        if (s.when) label += '?';
+        if (s.retry) label += `x${s.retry + 1}`;
+        return label;
+      })
+      .join(' -> ');
     return `AgentPipeline[${this._steps.length}]: ${chain}`;
+  }
+
+  /**
+   * 生成详细执行报告（run() 调用后使用）。
+   * @returns {object} 报告对象
+   */
+  report() {
+    const steps = this._steps.map((s, i) => ({
+      index: i,
+      agent: s.agent,
+      name: s.name,
+      status: s.status,
+      attempts: s.attempts || 0,
+      recovered: s.recovered || false,
+      error: s.error || null,
+      skippedReason: s.skippedReason || null,
+      hasResult: !!s.result,
+    }));
+
+    return {
+      totalSteps: this._steps.length,
+      steps,
+      completedCount: steps.filter((s) => s.status === 'done').length,
+      skippedCount: steps.filter((s) => s.status === 'skipped').length,
+      errorCount: steps.filter((s) => s.status === 'error').length,
+      recoveredCount: steps.filter((s) => s.recovered).length,
+      success: steps.every((s) => s.status !== 'error'),
+    };
   }
 }
