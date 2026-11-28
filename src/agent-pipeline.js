@@ -124,6 +124,51 @@ export class AgentPipeline {
   }
 
   /**
+   * 添加一个并行步骤：多个 agent 用同一份输入并发执行，结果按顺序合并为数组传给下一步。
+   * @param {string[]} agents - 并行执行的 agent 名称数组（必须在 registry 中已注册）
+   * @param {function|string} task - 任务模板。函数则接收前一步输出；字符串则固定不变
+   * @param {object} [options] - 与 step() 相同的选项（name/when/retry/retryDelay/onError/goto）
+   *   注意：并行步骤的 retry 是整步重试——任一个 agent 失败时，先等所有 agent 落定，再重新执行全部 agent。
+   * @returns {AgentPipeline} this（链式）
+   * @throws {RegistryError} agents 为空数组，或角色未注册
+   */
+  parallel(agents, task, options = {}) {
+    if (!Array.isArray(agents) || agents.length === 0) {
+      throw new RegistryError('parallel() requires a non-empty agents array');
+    }
+
+    for (const agentName of agents) {
+      if (!this._registry.has(agentName)) {
+        throw new RegistryError(
+          `Agent not registered: ${agentName}. Available: ${this._registry.list().join(', ')}`
+        );
+      }
+    }
+
+    const taskFn = typeof task === 'function' ? task : () => task;
+
+    this._steps.push({
+      agent: [...agents],
+      taskFn,
+      status: 'pending',
+      // 增强配置
+      name: options.name || null,
+      when: options.when || null,
+      retry: options.retry || 0,
+      retryDelay: options.retryDelay || 0,
+      onError: options.onError || null,
+      goto: options.goto || null,
+      // 运行时状态
+      attempts: 0,
+      skippedReason: null,
+      recovered: false,
+      parallel: true,
+    });
+
+    return this;
+  }
+
+  /**
    * 获取当前步骤数。
    * @returns {number}
    */
@@ -215,7 +260,19 @@ export class AgentPipeline {
         step.attempts = attempt + 1;
         try {
           const taskText = step.taskFn(currentInput);
-          stepResult = await bridge.runAs(step.agent, taskText);
+          if (step.parallel) {
+            // 并行步骤：所有 agent 共用同一份输入并发执行，结果按 agents 顺序合并为数组。
+            // 用 allSettled 而非 all：任一 agent 失败时先等其他 agent 落定再整步重试，
+            // 避免上一次尝试的慢 agent 与下一次尝试重叠、造成重复副作用。
+            const settled = await Promise.allSettled(
+              step.agent.map((agentName) => bridge.runAs(agentName, taskText))
+            );
+            const failed = settled.find((r) => r.status === 'rejected');
+            if (failed) throw failed.reason;
+            stepResult = settled.map((r) => r.value);
+          } else {
+            stepResult = await bridge.runAs(step.agent, taskText);
+          }
           stepError = null;
           break; // 成功，退出重试循环
         } catch (err) {
@@ -315,7 +372,8 @@ export class AgentPipeline {
     if (this._steps.length === 0) return 'AgentPipeline(empty)';
     const chain = this._steps
       .map((s, i) => {
-        let label = `${i + 1}.${s.agent}`;
+        const agentLabel = Array.isArray(s.agent) ? `[${s.agent.join('+')}]` : s.agent;
+        let label = `${i + 1}.${agentLabel}`;
         if (s.name) label += `(${s.name})`;
         if (s.when) label += '?';
         if (s.retry) label += `x${s.retry + 1}`;
@@ -333,6 +391,7 @@ export class AgentPipeline {
     const steps = this._steps.map((s, i) => ({
       index: i,
       agent: s.agent,
+      parallel: Array.isArray(s.agent),
       name: s.name,
       status: s.status,
       attempts: s.attempts || 0,
